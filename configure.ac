@@ -454,6 +454,7 @@ AC_CONFIG_FILES([
     libveriuser/Makefile
     tgt-blif/Makefile
     tgt-fpga/Makefile
+    tgt-kdb/Makefile
     tgt-null/Makefile
     tgt-pal/Makefile
     tgt-pcb/Makefile
