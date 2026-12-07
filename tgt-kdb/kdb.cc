@@ -118,6 +118,8 @@ struct ModRec {
     vector<SigRec> sigs;           /* signals, then parameters */
     vector<int> children;
     int startGid = 0;
+    string locFile;              /* derived definition file (def records) */
+    unsigned locLo = 0, locHi = 0;
 };
 
 static FileTab files;
@@ -669,6 +671,130 @@ static void attachDriver(SigRec& sr, int driverGid, unsigned line, int kind, boo
     sr.drivers.push_back({driverGid, line, kind, edge});
 }
 
+/* Definition locations (Module.definition) for def records.
+   ivl_scope_file/lineno of a module scope names the INSTANTIATION site
+   for instantiated modules, not the module's own text — but the KDB
+   contract (Surelog) carries the true definition site on def records:
+   the module's own file, from its header line to its end line. Derive
+   it from the def scope's own declarations: signal and parameter
+   declaration points fix the file (majority wins) and, together with
+   every process statement line, bracket the module text. Instance
+   records keep the scope (instantiation) location. */
+struct LocAcc {
+    map<string, unsigned> fileCount;
+    map<string, std::pair<unsigned, unsigned>> fileSpan;
+    vector<unsigned> procLines;
+};
+static vector<LocAcc> locAcc;
+
+static void locPoint(LocAcc& a, const char* f, unsigned line)
+{
+    if (!f || !line) return;
+    a.fileCount[f]++;
+    auto it = a.fileSpan.find(f);
+    if (it == a.fileSpan.end())
+        a.fileSpan[f] = std::make_pair(line, line);
+    else {
+        if (line < it->second.first) it->second.first = line;
+        if (line > it->second.second) it->second.second = line;
+    }
+}
+
+static void stmtLines(ivl_statement_t st, vector<unsigned>& out)
+{
+    if (!st) return;
+    unsigned line = ivl_stmt_lineno(st);
+    if (line) out.push_back(line);
+    switch (ivl_statement_type(st)) {
+    case IVL_ST_BLOCK:
+    case IVL_ST_FORK:
+    case IVL_ST_FORK_JOIN_ANY:
+    case IVL_ST_FORK_JOIN_NONE: {
+        unsigned n = ivl_stmt_block_count(st);
+        for (unsigned i = 0; i < n; i++) stmtLines(ivl_stmt_block_stmt(st, i), out);
+        return;
+    }
+    case IVL_ST_CONDIT:
+        stmtLines(ivl_stmt_cond_true(st), out);
+        stmtLines(ivl_stmt_cond_false(st), out);
+        return;
+    case IVL_ST_CASE:
+    case IVL_ST_CASEX:
+    case IVL_ST_CASEZ:
+    case IVL_ST_CASER: {
+        unsigned n = ivl_stmt_case_count(st);
+        for (unsigned i = 0; i < n; i++) stmtLines(ivl_stmt_case_stmt(st, i), out);
+        return;
+    }
+    case IVL_ST_WAIT:
+    case IVL_ST_DELAY:
+    case IVL_ST_DELAYX:
+    case IVL_ST_FOREVER:
+    case IVL_ST_REPEAT:
+    case IVL_ST_WHILE:
+    case IVL_ST_DO_WHILE:
+        stmtLines(ivl_stmt_sub_stmt(st), out);
+        return;
+    case IVL_ST_FORLOOP:
+        stmtLines(ivl_stmt_init_stmt(st), out);
+        stmtLines(ivl_stmt_sub_stmt(st), out);
+        stmtLines(ivl_stmt_step_stmt(st), out);
+        return;
+    default:
+        return;
+    }
+}
+
+static int procLocCb(ivl_process_t proc, void* /*data*/)
+{
+    ivl_scope_t sc = ivl_process_scope(proc);
+    auto it = scopeRec.find(sc);
+    if (it == scopeRec.end()) return 0;
+    int ri = it->second;
+    int di = mods[ri].isInstance ? mods[ri].def : ri;
+    if (di < 0 || (size_t)di >= mods.size() || mods[di].isInstance) return 0;
+    stmtLines(ivl_process_stmt(proc), locAcc[di].procLines);
+    return 0;
+}
+
+static void collectDefLocations(ivl_design_t des)
+{
+    locAcc.assign(mods.size(), LocAcc());
+    for (size_t i = 0; i < mods.size(); i++) {
+        if (mods[i].isInstance || !mods[i].scope) continue;
+        ivl_scope_t sc = mods[i].scope;
+        unsigned ns = ivl_scope_sigs(sc);
+        for (unsigned k = 0; k < ns; k++) {
+            ivl_signal_t sg = ivl_scope_sig(sc, k);
+            locPoint(locAcc[i], ivl_signal_file(sg), ivl_signal_lineno(sg));
+        }
+        unsigned np = ivl_scope_params(sc);
+        for (unsigned k = 0; k < np; k++) {
+            ivl_parameter_t pr = ivl_scope_param(sc, k);
+            locPoint(locAcc[i], ivl_parameter_file(pr), ivl_parameter_lineno(pr));
+        }
+    }
+    ivl_design_process(des, procLocCb, nullptr);
+    for (size_t i = 0; i < mods.size(); i++) {
+        if (mods[i].isInstance) continue;
+        LocAcc& a = locAcc[i];
+        const string* best = nullptr;
+        unsigned bestN = 0;
+        for (auto& kv : a.fileCount)
+            if (kv.second > bestN) { bestN = kv.second; best = &kv.first; }
+        if (!best) continue;
+        std::pair<unsigned, unsigned> sp = a.fileSpan[*best];
+        unsigned lo = sp.first, hi = sp.second;
+        for (unsigned l : a.procLines) {
+            if (l && l < lo) lo = l;
+            if (l > hi) hi = l;
+        }
+        mods[i].locFile = *best;
+        mods[i].locLo = lo;
+        mods[i].locHi = hi;
+    }
+}
+
 static string buildKb()
 {
     vector<SigRec*> byInstGid, byDefGid;
@@ -732,9 +858,15 @@ static string buildKb()
         if (r.scope) {
             PB loc;
             const char* f = ivl_scope_file(r.scope);
+            unsigned lo = ivl_scope_lineno(r.scope), hi = lo;
+            if (!r.isInstance && !r.locFile.empty()) {
+                f = r.locFile.c_str();
+                lo = r.locLo;
+                hi = r.locHi;
+            }
             if (f) loc.uvar(1, files.add(f));
-            loc.uvar(2, ivl_scope_lineno(r.scope));
-            loc.uvar(3, ivl_scope_lineno(r.scope));
+            loc.uvar(2, lo);
+            loc.uvar(3, hi);
             m.msg(3, loc);
         }
         if (!r.isInstance)
@@ -812,6 +944,7 @@ extern "C" int target_design(ivl_design_t des)
         collectScopes(roots[i], nullptr);
     }
     buildModules();
+    collectDefLocations(des);
     ivl_design_process(des, procCb, nullptr);
     deviceDrivers();
     portDrivers();
